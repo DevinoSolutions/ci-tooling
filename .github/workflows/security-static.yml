@@ -1,0 +1,212 @@
+# DevinoSolutions rails — shared static security checks.
+#
+# Three parts, each its own step so each gets its own budget of annotations:
+#
+#   semgrep    Semgrep Community Edition with the LOCAL rule pack in scripts/security-static/rules.
+#              `semgrep scan --config <local dir> --metrics=off`: no account, no `semgrep ci`, no
+#              upload, no registry fetch at run time.
+#   workflows  zizmor in offline mode over .github (no token, no API call) plus two checks zizmor has
+#              no audit for: toJSON(secrets|vars|env) in a step, and a publishing job triggered by a
+#              tag push or release with no `environment:`.
+#   secrets    gitleaks on the pull request's own commits (`--redact`: a found value is never
+#              printed), and tracked `.env*` / private key files.
+#
+# `mode: warn` (the default) never fails the job: findings are annotations and a job summary.
+# `mode: enforce` fails on any finding, and on any check that could not run.
+#
+# DIFF-AWARE RATCHET. A pull request is reported only on the lines it changes, so an old codebase is
+# not red on day one. Semgrep has --baseline-commit, but it scans the tree twice and cannot cover
+# zizmor, the workflow checks or the file checks; one diff filter in run.py covers all four.
+# `full-scan: true` reports everything (for a scheduled run).
+#
+# SAFE FOR FORKS. A plain `pull_request` caller, no secrets, `contents: read` and nothing else, no
+# comments written back to the pull request, and no `pull_request_target` anywhere. Nothing leaves the
+# runner: the only network traffic is fetching the pinned tools (PyPI wheels checked against hashes,
+# one GitHub release tarball checked against a sha256).
+#
+# SAME LAYOUT AS ci-lint.yml: public and secret-free; the tooling is fetched from this repository with
+# an anonymous checkout; inside this repository the pull request's own copy is used. The one
+# difference is the `tooling-ref` input, because a called workflow cannot learn its own commit (see
+# the note on the tooling checkout in ci-lint.yml). A caller pinned `@<sha>` passes the same sha as
+# `tooling-ref`; a caller on `@main` leaves it alone.
+name: security-static (org)
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: warn (report only, never fails) or enforce (fails on any finding)
+        required: false
+        type: string
+        default: warn
+      full-scan:
+        description: Report every finding in the repository, not just those on lines the change touches (scheduled runs)
+        required: false
+        type: boolean
+        default: false
+      runner:
+        description: Runner label. Empty picks ubuntu-devino for a private caller and ubuntu-latest for a public one. A scheduled caller must name it.
+        required: false
+        type: string
+        default: ''
+      tooling-ref:
+        description: Ref of DevinoSolutions/ci-tooling to take the rules and scripts from (callers pinned to a sha pass that sha)
+        required: false
+        type: string
+        default: main
+
+# Not `github.workflow`: in a called workflow it is the caller's name (see ci-lint.yml). The caller
+# template uses the prefix `security-static-caller-`, so the two groups differ.
+concurrency:
+  group: security-static-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.ref) }}
+
+permissions:
+  contents: read
+
+jobs:
+  security-static:
+    name: security checks
+    # On a schedule `github.event.repository` is absent, so a scheduled caller must name its runner;
+    # the first step refuses to go on without it.
+    runs-on: ${{ inputs.runner != '' && inputs.runner || (github.event.repository.private && 'ubuntu-devino' || 'ubuntu-latest') }}
+    timeout-minutes: 20
+    env:
+      SECURITY_MODE: ${{ inputs.mode }}
+      # The same interpreter pin as ci-lint.yml (see there for why).
+      UV_PYTHON: '3.12'
+      UV_HTTP_RETRIES: '10'
+      UV_HTTP_TIMEOUT: '60'
+      # Belt and braces: nothing here talks to a Semgrep or zizmor service.
+      SEMGREP_SEND_METRICS: 'off'
+      SEMGREP_ENABLE_VERSION_CHECK: '0'
+      ZIZMOR_OFFLINE: '1'
+    steps:
+      - name: Check the inputs
+        env:
+          MODE: ${{ inputs.mode }}
+          RUNNER_INPUT: ${{ inputs.runner }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            warn|enforce) ;;
+            *) echo "::error::mode must be 'warn' or 'enforce', not '$MODE'"; exit 1 ;;
+          esac
+          if [ "$EVENT" = "schedule" ] && [ -z "$RUNNER_INPUT" ]; then
+            echo "::error::a scheduled caller must pass 'runner:' (a private repository would otherwise land on a GitHub-hosted runner)"
+            exit 1
+          fi
+
+      - name: Check out the repository under review
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # gitleaks reads `base..head` and the ratchet diffs against the base: both need history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the rules and scripts from DevinoSolutions/ci-tooling
+        if: github.repository != 'DevinoSolutions/ci-tooling'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: DevinoSolutions/ci-tooling
+          ref: ${{ inputs.tooling-ref }}
+          path: .security-static-tooling
+          persist-credentials: false
+
+      - name: Locate the tooling
+        id: tooling
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REPOSITORY" = "DevinoSolutions/ci-tooling" ]; then
+            echo 'dir=scripts/security-static' >> "$GITHUB_OUTPUT"
+          else
+            echo 'dir=.security-static-tooling/scripts/security-static' >> "$GITHUB_OUTPUT"
+          fi
+
+      # Not astral-sh/setup-uv: see ci-lint.yml.
+      - name: Fetch uv
+        if: github.repository == 'DevinoSolutions/ci-tooling'
+        continue-on-error: ${{ inputs.mode != 'enforce' }}
+        uses: ./.github/actions/fetch-uv
+
+      - name: Fetch uv
+        if: github.repository != 'DevinoSolutions/ci-tooling'
+        continue-on-error: ${{ inputs.mode != 'enforce' }}
+        uses: ./.security-static-tooling/.github/actions/fetch-uv
+
+      - name: Fetch the security tools
+        if: github.repository == 'DevinoSolutions/ci-tooling'
+        continue-on-error: ${{ inputs.mode != 'enforce' }}
+        uses: ./.github/actions/fetch-security-tools
+        with:
+          lock-file: scripts/security-static/requirements.lock
+
+      - name: Fetch the security tools
+        if: github.repository != 'DevinoSolutions/ci-tooling'
+        continue-on-error: ${{ inputs.mode != 'enforce' }}
+        uses: ./.security-static-tooling/.github/actions/fetch-security-tools
+        with:
+          lock-file: .security-static-tooling/scripts/security-static/requirements.lock
+
+      - name: Resolve the diff base
+        id: base
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          FULL_SCAN: ${{ inputs.full-scan }}
+        run: |
+          set -euo pipefail
+          base=""
+          head="$GITHUB_SHA"
+          case "$EVENT" in
+            pull_request) base="$PR_BASE_SHA"; head="$PR_HEAD_SHA" ;;
+            push) base="$PUSH_BEFORE" ;;
+          esac
+          # All zeros: the first push of a branch has no earlier commit to diff against.
+          case "$base" in 0000000000000000000000000000000000000000) base="" ;; esac
+          echo "base=${base}" >> "$GITHUB_OUTPUT"
+          echo "head=${head}" >> "$GITHUB_OUTPUT"
+          if [ "$FULL_SCAN" = "true" ]; then
+            echo 'scan=--full-scan' >> "$GITHUB_OUTPUT"
+          else
+            echo 'scan=' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Semgrep (local rule pack)
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ steps.base.outputs.base }}
+          HEAD_SHA: ${{ steps.base.outputs.head }}
+          SCAN: ${{ steps.base.outputs.scan }}
+          MODE: ${{ inputs.mode }}
+          TOOLING_DIR: ${{ steps.tooling.outputs.dir }}
+        run: |
+          # shellcheck disable=SC2086 # SCAN is a flag or empty
+          bash "$TOOLING_DIR/run.sh" semgrep --mode "$MODE" --base "$BASE_SHA" --head "$HEAD_SHA" $SCAN --heading
+
+      - name: Workflows (zizmor offline and custom checks)
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ steps.base.outputs.base }}
+          HEAD_SHA: ${{ steps.base.outputs.head }}
+          SCAN: ${{ steps.base.outputs.scan }}
+          MODE: ${{ inputs.mode }}
+          TOOLING_DIR: ${{ steps.tooling.outputs.dir }}
+        run: |
+          # shellcheck disable=SC2086
+          bash "$TOOLING_DIR/run.sh" workflows --mode "$MODE" --base "$BASE_SHA" --head "$HEAD_SHA" $SCAN
+
+      - name: Secrets (gitleaks and tracked files)
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ steps.base.outputs.base }}
+          HEAD_SHA: ${{ steps.base.outputs.head }}
+          SCAN: ${{ steps.base.outputs.scan }}
+          MODE: ${{ inputs.mode }}
+          TOOLING_DIR: ${{ steps.tooling.outputs.dir }}
+        run: |
+          # shellcheck disable=SC2086
+          bash "$TOOLING_DIR/run.sh" secrets --mode "$MODE" --base "$BASE_SHA" --head "$HEAD_SHA" $SCAN

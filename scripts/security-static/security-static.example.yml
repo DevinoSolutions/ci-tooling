@@ -1,0 +1,32 @@
+# .security-static.yml: the per-repository config for the shared security-static workflow.
+# Everything is optional. The file is read from the checked-out tree, so a change to it is an ordinary
+# reviewable diff; protect it with CODEOWNERS if the check is enforced.
+version: 1
+
+# Rule `browser-launch-outside-helper`: the file(s) that are allowed to launch a headless browser.
+browser-helpers:
+  - src/lib/browser.ts
+
+# Rules `customer-url-fetched-without-guard` and `stored-url-fetched-without-guard`: functions that
+# make a URL safe to fetch (resolve once, check the connected address, re-check every redirect). A
+# value that passes through one is clean; a call used as a check statement (`assertPublic(url);`)
+# cleans the variable it was given.
+outbound-guards:
+  - assertPublicUrl
+  - guardedFetch
+  - net.safeUrl
+
+# Paths no check looks at (globs: `*` and `?` stay in one directory, `**` crosses them, a name with no
+# slash matches at any depth, a trailing slash means everything below).
+exclude-paths:
+  - e2e/fixtures/
+
+# Silence one rule for some paths. A reason is required: it is what a reviewer reads. `rule` may end
+# in `*` (`zizmor/*`) or be `*`.
+allow:
+  - rule: secret-compared-with-equality
+    paths: [src/legacy/webhook.ts]
+    reason: compares against a public identifier, not a secret; removed with the legacy webhook
+
+# Lowest zizmor severity reported: informational, low, medium (default) or high.
+zizmor-min-severity: medium

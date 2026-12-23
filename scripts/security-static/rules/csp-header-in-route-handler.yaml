@@ -1,0 +1,31 @@
+rules:
+  - id: csp-header-in-route-handler
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      This route handler sets a Content-Security-Policy header. Check that next.config does not
+      set the same header for this path: when it does, the framework's value replaces the one set
+      here and the route's policy is silently dropped. Exclude this path from the app-wide header
+      rule, then test the header the deployed route actually serves.
+    metadata:
+      category: security
+      cwe: "CWE-693: Protection Mechanism Failure"
+      fix: Exclude this path from the next.config headers() rule and assert the served Content-Security-Policy in a test.
+    patterns:
+      - pattern-inside: |
+          export async function $METHOD(...) { ... }
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$
+      - pattern-either:
+          - pattern: $H.set("Content-Security-Policy", ...)
+          - pattern: $H.append("Content-Security-Policy", ...)
+          - pattern: $H.set("Content-Security-Policy-Report-Only", ...)
+          - pattern: $H.set("content-security-policy", ...)
+          - pattern: $H.append("content-security-policy", ...)
+          - pattern: $R.setHeader("Content-Security-Policy", ...)
+          - pattern: $R.setHeader("content-security-policy", ...)
+          - pattern: |
+              {..., "Content-Security-Policy": $V, ...}
+          - pattern: |
+              {..., "content-security-policy": $V, ...}

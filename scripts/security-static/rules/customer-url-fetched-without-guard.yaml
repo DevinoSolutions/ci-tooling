@@ -1,0 +1,86 @@
+rules:
+  # Two rules, one message. Semgrep Community Edition taint mode follows data inside ONE function
+  # (no cross-function, no cross-file flow), so a flow that crosses a function boundary is not seen.
+  # The repository lists its own guard functions under `outbound-guards:` in .security-static.yml;
+  # scripts/security-static/run.py appends them to `pattern-sanitizers` of both rules at run time.
+  - id: customer-url-fetched-without-guard
+    mode: taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      customer-supplied URL fetched without the shared outbound guard: resolve once, check the
+      address you connect to, re-check every redirect. A URL that came from a request is attacker
+      chosen; a hostname checked and then fetched again can resolve to a different address the
+      second time. List your guard function under `outbound-guards:` in .security-static.yml.
+    metadata:
+      category: security
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+      fix: Pass the URL through the repository's outbound guard (resolve once, check the connected address, re-check each redirect).
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.body
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: new URL($REQ.url)
+              - pattern: $REQ.request.body
+              - pattern: $REQ.request.query
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(req|request|ctx|context|event)$
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fetch($URL, ...)
+              - pattern: axios($URL, ...)
+              - pattern: axios.$M($URL, ...)
+              - pattern: got($URL, ...)
+              - pattern: got.$M($URL, ...)
+              - pattern: undici.request($URL, ...)
+              - pattern: undici.fetch($URL, ...)
+              - pattern: $PAGE.goto($URL, ...)
+              - pattern: "axios({url: $URL, ...})"
+              - pattern: "axios.request({url: $URL, ...})"
+          - focus-metavariable: $URL
+          - metavariable-regex:
+              metavariable: $URL
+              regex: '(?s)^(?!\s*[`"'']https?://[^/@?#$`"'']+/).*'
+    pattern-sanitizers: []
+  - id: stored-url-fetched-without-guard
+    mode: taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      customer-supplied URL fetched without the shared outbound guard: resolve once, check the
+      address you connect to, re-check every redirect. A URL a customer saved earlier is still
+      attacker chosen, and the address it resolves to can change after it was stored. List your
+      guard function under `outbound-guards:` in .security-static.yml.
+    metadata:
+      category: security
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+      fix: Pass the stored URL through the repository's outbound guard (resolve once, check the connected address, re-check each redirect).
+    pattern-sources:
+      - pattern: $DB.$A.$FIND(...)
+      - pattern: $DB.$A.$B.$FIND(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fetch($URL, ...)
+              - pattern: axios($URL, ...)
+              - pattern: axios.$M($URL, ...)
+              - pattern: got($URL, ...)
+              - pattern: got.$M($URL, ...)
+              - pattern: undici.request($URL, ...)
+              - pattern: undici.fetch($URL, ...)
+              - pattern: $PAGE.goto($URL, ...)
+              - pattern: "axios({url: $URL, ...})"
+              - pattern: "axios.request({url: $URL, ...})"
+          - focus-metavariable: $URL
+          - metavariable-regex:
+              metavariable: $URL
+              regex: '(?is)^(?!\s*[`"'']https?://[^/@?#$`"'']+/).*(url|website)'
+    pattern-sanitizers: []

@@ -1,0 +1,100 @@
+rules:
+  # Taint mode (Semgrep CE follows data inside one function): the BODY of a response comes from a
+  # storage or file read, and the response either has no Content-Disposition at all or an inline
+  # one, with a Content-Type that is not a string literal. A literal type is a decision the author
+  # made; a variable type is whatever the uploader said it was.
+  - id: user-file-served-inline
+    mode: taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      A file read from storage is served with a Content-Type taken from a variable and no
+      `Content-Disposition: attachment`. A user-supplied file with an active type (HTML, SVG, XML)
+      then runs as a page on your origin. Force a download for user files unless the type is on an
+      allow-list of raster image types, and send `X-Content-Type-Options: nosniff`.
+    metadata:
+      category: security
+      cwe: "CWE-79: Cross-site Scripting"
+      fix: Send Content-Disposition attachment (or allow-list raster image types for inline) and X-Content-Type-Options nosniff.
+    pattern-sources:
+      - pattern: $S.send(new GetObjectCommand(...))
+      - pattern: $S.getObject(...)
+      - pattern: createReadStream(...)
+      - pattern: fs.createReadStream(...)
+      - pattern: readFile(...)
+      - pattern: readFileSync(...)
+      - pattern: fs.readFileSync(...)
+      - pattern: fs.readFile(...)
+      - pattern: fs.promises.readFile(...)
+      - pattern: $B.file(...).createReadStream(...)
+      - pattern: $B.file(...).download(...)
+      - pattern: $SB.storage.from(...).download(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  new Response($B, {..., headers: {..., "Content-Type": $CT, ...}, ...})
+              - pattern: |
+                  new NextResponse($B, {..., headers: {..., "Content-Type": $CT, ...}, ...})
+          - focus-metavariable: $B
+          - pattern-not: |
+              new $R($X, {..., headers: {..., "Content-Type": "...", ...}, ...})
+          - pattern-not: |
+              new $R($X, {..., headers: {..., "Content-Disposition": ..., ...}, ...})
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  new Response($B, {..., headers: {..., "Content-Type": $CT, ..., "Content-Disposition": $D, ...}, ...})
+              - pattern: |
+                  new Response($B, {..., headers: {..., "Content-Disposition": $D, ..., "Content-Type": $CT, ...}, ...})
+              - pattern: |
+                  new NextResponse($B, {..., headers: {..., "Content-Type": $CT, ..., "Content-Disposition": $D, ...}, ...})
+              - pattern: |
+                  new NextResponse($B, {..., headers: {..., "Content-Disposition": $D, ..., "Content-Type": $CT, ...}, ...})
+          - focus-metavariable: $B
+          - metavariable-regex:
+              metavariable: $D
+              regex: '^["''`]\s*inline'
+          - pattern-not: |
+              new $R($X, {..., headers: {..., "Content-Type": "...", ...}, ...})
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.send($B)
+              - pattern: $RES.end($B)
+              - pattern: $B.pipe($RES)
+          - pattern-either:
+              - pattern-inside: |
+                  $RES.setHeader("Content-Type", $CT);
+                  ...
+              - pattern-inside: |
+                  $RES.set("Content-Type", $CT);
+                  ...
+              - pattern-inside: |
+                  $RES.header("Content-Type", $CT);
+                  ...
+              - pattern-inside: |
+                  $RES.type($CT);
+                  ...
+          - focus-metavariable: $B
+          - pattern-not-inside: |
+              $RES.$M("Content-Disposition", ...);
+              ...
+          - metavariable-regex:
+              metavariable: $CT
+              regex: '^(?!["''`])'
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  new Response($B, {..., headers: $H, ...})
+              - pattern: |
+                  new NextResponse($B, {..., headers: $H, ...})
+          - pattern-inside: |
+              $H.set("Content-Type", $CT);
+              ...
+          - focus-metavariable: $B
+          - pattern-not-inside: |
+              $H.set("Content-Disposition", ...);
+              ...
+          - metavariable-regex:
+              metavariable: $CT
+              regex: '^(?!["''`])'
