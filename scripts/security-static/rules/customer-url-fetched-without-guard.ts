@@ -5,6 +5,10 @@ import { db } from "./db";
 
 declare const prisma: any;
 declare const page: any;
+declare function createReadUrl(key: string): Promise<{ url: string }>;
+declare const LANDING_URL: string;
+declare const navigator: any;
+declare class ClipboardItem { constructor(x: any); }
 declare function safeFetch(u: string): Promise<Response>;
 declare function assertPublicUrl(u: string): string;
 
@@ -56,6 +60,9 @@ export async function sync(id: string) {
   const hook = await db.query.hooks.findFirst();
   // ruleid: stored-url-fetched-without-guard
   await axios.post(hook!.callbackUrl, {});
+  const rows = await ctx.db.site.findMany();
+  // ruleid: stored-url-fetched-without-guard
+  await fetch(rows[0].imageUrl);
 }
 
 // ---- negatives ---------------------------------------------------------------------------
@@ -73,6 +80,25 @@ export async function negatives(req: any, id: string) {
   await fetch(`https://api.example.com/sites/${site.id}`);
   // ok: stored-url-fetched-without-guard
   await fetch(process.env.INTERNAL_API_URL!);
+  // A nested call that is not a record read is not a source of stored data.
+  const markdownUrl = "/docs/page.md";
+  await navigator.clipboard.write([
+    new ClipboardItem({
+      // ok: stored-url-fetched-without-guard
+      "text/plain": fetch(markdownUrl).then((r) => r.text()),
+    }),
+  ]);
+  const attachment = await prisma.attachment.findUnique({ where: { id } });
+  const { url: readUrl } = await createReadUrl(attachment.fileKey);
+  // ok: stored-url-fetched-without-guard
+  await fetch(readUrl, { cache: "no-store" });
+  const found = [1, 2].find((n) => n > 1);
+  const cache = new Map<string, string>();
+  const cachedUrl = cache.get("k");
+  // ok: stored-url-fetched-without-guard
+  await fetch(cachedUrl!);
+  // ok: stored-url-fetched-without-guard
+  await page.goto(`${LANDING_URL}${found}`);
   // ok: customer-url-fetched-without-guard
   await fetch("https://api.example.com/search?q=" + encodeURIComponent(body.q));
 }

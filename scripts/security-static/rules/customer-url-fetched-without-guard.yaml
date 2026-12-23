@@ -52,6 +52,10 @@ rules:
     pattern-sanitizers: []
   - id: stored-url-fetched-without-guard
     mode: taint
+    # A function result is not the stored value: `const { url } = await presign(row.key)` is a URL the
+    # server just made, not one a customer saved. Field reads on the record itself still carry the taint.
+    options:
+      taint_assume_safe_functions: true
     languages: [javascript, typescript]
     severity: WARNING
     message: >-
@@ -63,9 +67,20 @@ rules:
       category: security
       cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
       fix: Pass the stored URL through the repository's outbound guard (resolve once, check the connected address, re-check each redirect).
+    # A record read through an ORM-style handle: `prisma.site.findFirst(...)`, `db.query.hooks.findMany(...)`.
+    # Both the handle and the method name are restricted; an unrestricted `$A.$B.$C(...)` would make every
+    # nested call (`navigator.clipboard.write(...)`, `expect(x).y.find(...)`) a source of customer data.
     pattern-sources:
-      - pattern: $DB.$A.$FIND(...)
-      - pattern: $DB.$A.$B.$FIND(...)
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.$A.$FIND(...)
+              - pattern: $DB.$A.$B.$FIND(...)
+          - metavariable-regex:
+              metavariable: $FIND
+              regex: '^(find|findFirst|findFirstOrThrow|findMany|findUnique|findUniqueOrThrow|findOne|findOneBy|findById|findAll|findBy\w*)$'
+          - metavariable-regex:
+              metavariable: $DB
+              regex: '^(?:[\w$]+\.)*(prisma|db|tx|trx|database|knex|orm|repo|repository|\w+Repo|\w+Repository|dbClient|prismaClient)$'
     pattern-sinks:
       - patterns:
           - pattern-either:
