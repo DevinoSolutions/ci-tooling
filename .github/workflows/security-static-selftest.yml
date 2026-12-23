@@ -1,0 +1,75 @@
+# Tests for the shared security-static checks: the unit tests, the Semgrep rule tests, and one real
+# call of the reusable workflow on this repository (warn mode), so every pull request that touches the
+# checks exercises them end to end. This repository is public: GitHub-hosted runners, never the
+# self-hosted pool.
+name: security-static selftest
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/security-static.yml
+      - .github/workflows/security-static-selftest.yml
+      - .github/actions/fetch-security-tools/**
+      - scripts/security-static/**
+      - .security-static.yml
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/security-static.yml
+      - .github/workflows/security-static-selftest.yml
+      - .github/actions/fetch-security-tools/**
+      - scripts/security-static/**
+      - .security-static.yml
+
+concurrency:
+  group: security-static-selftest-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest and rule tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: '3.12'
+      UV_HTTP_RETRIES: '10'
+      UV_HTTP_TIMEOUT: '60'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Fetch uv
+        uses: ./.github/actions/fetch-uv
+      # The same action the reusable workflow runs, so the pins in requirements.lock and the gitleaks
+      # digest are proven by installing them here.
+      - name: Fetch the security tools
+        uses: ./.github/actions/fetch-security-tools
+        with:
+          lock-file: scripts/security-static/requirements.lock
+      # pytest and its four dependencies from a hash-locked file, like the tools themselves.
+      - name: Install pytest next to the tools
+        run: |
+          uv --no-config pip install --python "$SECURITY_TOOLS_DIR/venv/bin/python" \
+            --require-hashes --only-binary :all: --no-deps --quiet \
+            -r scripts/security-static/requirements-test.lock
+      - name: Semgrep rule tests (positive and negative cases)
+        run: |
+          set -euo pipefail
+          export PATH="$SECURITY_TOOLS_DIR/venv/bin:$SECURITY_TOOLS_DIR/bin:$PATH"
+          semgrep --test --metrics=off --disable-version-check --quiet scripts/security-static/rules
+      - name: pytest
+        run: |
+          set -euo pipefail
+          export PATH="$SECURITY_TOOLS_DIR/venv/bin:$SECURITY_TOOLS_DIR/bin:$PATH"
+          python -m pytest scripts/security-static -q
+
+  call:
+    name: the reusable workflow, called on this repository
+    uses: ./.github/workflows/security-static.yml
+    with:
+      mode: warn
+      # Inside this repository the called workflow uses its own checkout, so the ref is not fetched.
+      tooling-ref: ${{ github.sha }}

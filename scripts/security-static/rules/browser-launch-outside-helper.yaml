@@ -1,0 +1,25 @@
+rules:
+  - id: browser-launch-outside-helper
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      Headless browser launched outside the repository's approved browser helper. Every page a
+      browser loads is code and network access running in your process tree, so launch one in
+      exactly one reviewed place (the helper sets the sandbox flags, the timeouts, and the outbound
+      address policy). Route this through that helper, or list the file under `browser-helpers:` in
+      .security-static.yml if it is the helper.
+    metadata:
+      category: security
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+      fix: Call the repository's approved browser helper instead of launching a browser here.
+    pattern-either:
+      - pattern: chromium.launch(...)
+      - pattern: firefox.launch(...)
+      - pattern: webkit.launch(...)
+      - pattern: puppeteer.launch(...)
+      - pattern: chromium.launchPersistentContext(...)
+      - pattern: firefox.launchPersistentContext(...)
+      - pattern: webkit.launchPersistentContext(...)
+      - pattern: $PW.chromium.launch(...)
+      - pattern: $PW.firefox.launch(...)
+      - pattern: $PW.webkit.launch(...)

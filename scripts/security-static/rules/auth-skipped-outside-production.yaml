@@ -1,0 +1,47 @@
+rules:
+  # Two shapes of the same mistake, both inside one block:
+  #   1. a development / non-production condition returns early, and a verification call follows;
+  #   2. the verification call sits inside a production-only condition, so it never runs elsewhere.
+  # "Verification call" is a call whose name says signature / auth / session / token / jwt / hmac.
+  # A rule that tried to prove "this header alone skips auth" would be guessing, so it is left out
+  # (see the README); this one only fires when a verifier and an environment test meet in one block.
+  - id: auth-skipped-outside-production
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      Signature or authentication verification is skipped based on the environment (NODE_ENV or a
+      local-dev flag). A staging or preview deployment that is not NODE_ENV=production, or one with a
+      mistyped variable, then accepts unauthenticated requests. Verify in every environment and give
+      local development a test secret or a stub verifier instead of a bypass.
+    metadata:
+      category: security
+      cwe: "CWE-287: Improper Authentication"
+      fix: Remove the environment bypass; always verify, and inject a test secret for local development.
+    patterns:
+      - pattern-either:
+          - pattern: |
+              if ($COND) { ... return ...; }
+              ...
+              <... $V(...) ...>;
+          - pattern: |
+              if ($COND) { ... return ...; }
+              ...
+              <... $O.$V(...) ...>;
+          - pattern: |
+              if ($COND) return ...;
+              ...
+              <... $V(...) ...>;
+          - pattern: |
+              if ($COND) return ...;
+              ...
+              <... $O.$V(...) ...>;
+          - pattern: |
+              if ($COND) { ... <... $V(...) ...>; ... }
+          - pattern: |
+              if ($COND) { ... <... $O.$V(...) ...>; ... }
+      - metavariable-regex:
+          metavariable: $COND
+          regex: '(?s).*(NODE_ENV\s*!==?\s*["'']production["'']|NODE_ENV\s*===?\s*["'']production["'']|NODE_ENV\s*===?\s*["''](development|test)["'']|\bisLocalDev\b|\bisLocal\b|\bisDevelopment\b|\bisDev\b|\bisProd(uction)?\b|\bIS_LOCAL_DEV\b).*'
+      - metavariable-regex:
+          metavariable: $V
+          regex: '(?i)^(\w*(verif|signature|authenticat|authoriz|hmac|jwt)\w*|constructEvent|getSession|getServerSession|getToken|requireAuth|checkAuth|requireSession|auth|validateToken|timingSafeEqual)$'

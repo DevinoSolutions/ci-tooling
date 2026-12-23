@@ -1,0 +1,72 @@
+name: Fetch security tools
+description: >-
+  Install the pinned tools the security-static workflow runs: Semgrep Community Edition and zizmor
+  from a hash-locked requirements file, and the gitleaks release binary checked against a pinned
+  sha256. Nothing is fetched at scan time, and nothing unverified is ever run.
+
+# Why a composite action: the reusable security-static.yml uses it, and so does this repository's own
+# self-test, and a scheduled run on the default branch must be able to warm the cache (see
+# fetch-uv/action.yml for the same reasoning about cache scopes).
+#
+# What is pinned, and where it comes from:
+#   * semgrep, zizmor, pyyaml and every dependency: scripts/security-static/requirements.lock, made
+#     by `uv pip compile requirements.in --generate-hashes`. Installed with --require-hashes
+#     --only-binary --no-deps, so a package whose hash is not in the lock does not install.
+#   * gitleaks: version and sha256 below, from the release's `gitleaks_<version>_checksums.txt`.
+#     The tarball is checked on every path (cache or download) before it is extracted.
+#
+# Linux x86_64 only (the one gitleaks tarball pinned here, and the Semgrep wheel in the lock is a
+# manylinux_2_34 build, so the runner needs glibc 2.34 or newer). Any other runner fails loudly.
+#
+# Upgrading: bump requirements.in, regenerate the lock, and for gitleaks change version and sha256
+# together. The self-test runs the tools, so a bad pin goes red on the pull request that makes it.
+
+inputs:
+  lock-file:
+    description: Path (relative to the workspace) of scripts/security-static/requirements.lock
+    required: true
+  gitleaks-version:
+    description: gitleaks release (no leading v)
+    default: "8.30.1"
+  gitleaks-sha256:
+    description: sha256 of gitleaks_<version>_linux_x64.tar.gz
+    default: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+runs:
+  using: composite
+  steps:
+    - name: Require a Linux x86_64 runner
+      if: runner.os != 'Linux' || runner.arch != 'X64'
+      shell: bash
+      run: |
+        echo "::error::fetch-security-tools pins x86_64 Linux builds; this runner is ${RUNNER_OS}/${RUNNER_ARCH}"
+        exit 1
+
+    - name: Restore the tool cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/security-tools-cache
+        key: security-tools-${{ inputs.gitleaks-sha256 }}-${{ hashFiles(inputs.lock-file) }}
+
+    - name: Install the pinned tools
+      shell: bash
+      env:
+        SECTOOLS_LOCK: ${{ inputs.lock-file }}
+        SECTOOLS_GITLEAKS_VERSION: ${{ inputs.gitleaks-version }}
+        SECTOOLS_GITLEAKS_SHA256: ${{ inputs.gitleaks-sha256 }}
+        SECTOOLS_CACHE_DIR: ${{ runner.temp }}/security-tools-cache
+        SECTOOLS_DIR: ${{ runner.temp }}/security-tools
+      run: bash "$GITHUB_ACTION_PATH/install.sh"
+
+    - name: Save the tool cache
+      # Only after the install above verified every file. Only where the entry can be read again:
+      # a pull request run in another repository would store an entry only that pull request reads
+      # (the same rule as fetch-uv).
+      if: >-
+        steps.restore.outputs.cache-hit != 'true' &&
+        !(github.event_name == 'pull_request' && github.repository != 'DevinoSolutions/ci-tooling')
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/security-tools-cache
+        key: security-tools-${{ inputs.gitleaks-sha256 }}-${{ hashFiles(inputs.lock-file) }}
