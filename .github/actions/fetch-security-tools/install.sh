@@ -23,6 +23,12 @@ url="${SECTOOLS_GITLEAKS_URL:-https://github.com/gitleaks/gitleaks/releases/down
 tarball="$cache_dir/$asset"
 mkdir -p "$cache_dir" "$tools_dir/bin"
 
+# The lock file is workspace-relative: make it absolute, then leave the workspace. The workspace is
+# the repository under review, and uv would otherwise read a `uv.toml`, a `[tool.uv]` table in a
+# `pyproject.toml` or a `.python-version` from it (index URLs, `required-version`, find-links...).
+lock="$(realpath "$lock")"
+cd "$tools_dir"
+
 matches_pin() {
   echo "${sha256}  $1" | sha256sum -c - >/dev/null 2>&1
 }
@@ -51,10 +57,11 @@ chmod +x "$tools_dir/bin/gitleaks"
 
 # --- semgrep, zizmor, pyyaml ---------------------------------------------------------------------
 export UV_CACHE_DIR="$cache_dir/uv"
-uv venv --python "${UV_PYTHON:-3.12}" "$tools_dir/venv" >/dev/null
-uv pip install --python "$tools_dir/venv/bin/python" \
+# `--no-config`: no uv.toml or pyproject.toml discovery at all, whatever the directory.
+uv --no-config venv --python "${UV_PYTHON:-3.12}" "$tools_dir/venv" >/dev/null
+uv --no-config pip install --python "$tools_dir/venv/bin/python" \
   --require-hashes --only-binary :all: --no-deps --quiet -r "$lock"
-uv cache prune --ci >/dev/null 2>&1 || true
+uv --no-config cache prune --ci >/dev/null 2>&1 || true
 
 # --- what is installed ---------------------------------------------------------------------------
 "$tools_dir/venv/bin/semgrep" --version

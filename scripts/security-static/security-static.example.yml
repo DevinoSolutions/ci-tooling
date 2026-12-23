@@ -1,6 +1,7 @@
 # .security-static.yml: the per-repository config for the shared security-static workflow.
-# Everything is optional. The file is read from the checked-out tree, so a change to it is an ordinary
-# reviewable diff; protect it with CODEOWNERS if the check is enforced.
+# Everything is optional. On a pull request the file is read from the BASE commit, so a pull request
+# cannot loosen the check that judges it (a change to the file takes effect after merge); protect it
+# with CODEOWNERS if the check is enforced.
 version: 1
 
 # Rule `browser-launch-outside-helper`: the file(s) that are allowed to launch a headless browser.

@@ -49,8 +49,12 @@ jobs:
         uses: ./.github/actions/fetch-security-tools
         with:
           lock-file: scripts/security-static/requirements.lock
+      # pytest and its four dependencies from a hash-locked file, like the tools themselves.
       - name: Install pytest next to the tools
-        run: uv pip install --python "$SECURITY_TOOLS_DIR/venv/bin/python" --quiet pytest==9.2.0
+        run: |
+          uv --no-config pip install --python "$SECURITY_TOOLS_DIR/venv/bin/python" \
+            --require-hashes --only-binary :all: --no-deps --quiet \
+            -r scripts/security-static/requirements-test.lock
       - name: Semgrep rule tests (positive and negative cases)
         run: |
           set -euo pipefail
@@ -67,3 +71,5 @@ jobs:
     uses: ./.github/workflows/security-static.yml
     with:
       mode: warn
+      # Inside this repository the called workflow uses its own checkout, so the ref is not fetched.
+      tooling-ref: ${{ github.sha }}

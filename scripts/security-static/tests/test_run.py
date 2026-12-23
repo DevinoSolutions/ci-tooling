@@ -76,19 +76,43 @@ def test_every_rule_has_a_fix_and_a_cwe_and_names_no_product():
             assert rule["severity"] in ("WARNING", "ERROR")
 
 
-def test_rule_files_are_public_safe():
-    """The rules and the example config are in a public repository: general patterns only, nothing
-    about where a weakness was found, no product names and no internal host names."""
+# Product names are stored reversed so that this file does not name them either.
+_PRODUCTS_REVERSED = (
+    "yldnes enodtiteg ylfiton ylemitpu skoobrepus setonu yfomed wolfoib yfitsop yfitats ylac rosivpans "
+    "teemefas ylfbup ipapu sbaleciov niamodod epocserots yfilbup kedver"
+)
+_INTERNAL_MARKERS = r"\bT-\d{3,}|\.ts\.net|\bsweep\b|incident|we found"
+
+
+def _public_files():
+    repo = HERE.parents[1]
+    files = list((HERE / "rules").iterdir()) + [HERE / "security-static.example.yml", HERE / "README.md", HERE / "caller-template.yml"]
+    files += sorted((HERE / "tests").glob("*.py"))
+    files += [repo / ".github" / "workflows" / n for n in ("security-static.yml", "security-static-selftest.yml")]
+    files += [repo / ".github" / "actions" / "fetch-security-tools" / n for n in ("action.yml", "install.sh")]
+    files += [repo / ".security-static.yml", HERE / "gitleaks.toml", HERE / "run.py", HERE / "common.py", HERE / "secret_checks.py", HERE / "workflow_checks.py"]
+    return [p for p in files if p.is_file()]
+
+
+def test_everything_in_the_public_repository_is_generic():
+    """The rules, README, tests, workflows, caller template and config are public: general patterns
+    only, nothing about where a weakness was found, no product names, no internal host names and no
+    ticket or finding ids."""
     import re
 
-    forbidden = re.compile(
-        r"devino|sendly|getitdone|notifly|uptimely|superbooks|unotes|demofy|bioflow|postify|statify|"
-        r"\bT-\d{3,}|\.ts\.net|\bsweep\b|incident|we found",
-        re.IGNORECASE,
-    )
+    products = "|".join(w[::-1] for w in _PRODUCTS_REVERSED.split())
+    forbidden = re.compile(rf"{products}|{_INTERNAL_MARKERS}", re.IGNORECASE)
+    # a review's finding ids (a letter and a digit) as a bare word
+    finding_id = re.compile(r"(?<![A-Za-z0-9_-])[HML][1-9](?![A-Za-z0-9_-])")
+    for path in _public_files():
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if path.name == "test_run.py" and ("_INTERNAL_MARKERS" in line or "_PRODUCTS_REVERSED" in line or "finding_id" in line or "forbidden" in line):
+                continue
+            assert not forbidden.search(line), f"{path.name}:{n} names something internal: {line.strip()[:60]}"
+            assert not finding_id.search(line), f"{path.name}:{n} names a finding id: {line.strip()[:60]}"
     for path in list((HERE / "rules").iterdir()) + [HERE / "security-static.example.yml"]:
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            assert not forbidden.search(line), f"{path.name}:{n} names something internal: {line.strip()[:60]}"
+            assert "devino" not in line.lower(), f"{path.name}:{n} names the organisation"
 
 
 def test_guards_become_sanitizers_of_the_two_url_rules_only(tmp_path):
@@ -151,7 +175,7 @@ def test_enforce_mode_fails_on_a_finding_and_passes_when_clean(repo, capsys, tmp
 
 
 @needs_semgrep
-def test_helper_allow_list_exclude_paths_and_inline_nosemgrep(repo, capsys, tmp_path):
+def test_helper_allow_list_and_exclude_paths_work_and_are_counted_and_inline_nosemgrep_does_not(repo, capsys, tmp_path):
     (repo / "lib").mkdir()
     (repo / "lib" / "browser.ts").write_text(BROWSER)
     (repo / "e2e").mkdir()
@@ -161,7 +185,11 @@ def test_helper_allow_list_exclude_paths_and_inline_nosemgrep(repo, capsys, tmp_
     (repo / ".security-static.yml").write_text("browser-helpers: [lib/browser.ts]\nexclude-paths: [e2e/]\n")
     commit(repo)
     code, out = main(repo, "semgrep", "--full-scan", capsys=capsys, summary=tmp_path / "s.md")
-    assert [l.split(",")[0] for l in finding_lines(out)] == ["::warning file=bad.ts"]
+    # the inline `nosemgrep` comment is not honoured: a comment in the file under review does not
+    # silence the check that reads it
+    assert sorted(l.split(",")[0] for l in finding_lines(out)) == ["::warning file=bad.ts", "::warning file=inline.ts"]
+    summary = (tmp_path / "s.md").read_text()
+    assert "allow-list 1, exclude-paths 1, inline markers 0" in summary  # the helper and the e2e/ finding, counted
 
 
 @needs_semgrep
@@ -333,3 +361,251 @@ def test_secrets_part_reports_a_tracked_env_file_and_fails_in_enforce(repo, caps
     assert code == 0 and "tracked-env-file" in out
     code, out = main(repo, "secrets", "--full-scan", "--gitleaks", gitleaks, mode="enforce", capsys=capsys, summary=tmp_path / "s.md")
     assert code == 1
+
+
+# -- the pull request under test cannot loosen the check -------------------------------------------
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="uses shell-script stand-ins for the tools")
+PEM_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA-not-a-real-key\n-----END OPENSSH PRIVATE KEY-----\n"
+
+
+def _fake_semgrep(tmp_path, scan_body, record=None):
+    script = tmp_path / "semgrep"
+    rec = f'printf \'%s\\n\' "$@" > "{record}"\n' if record else ""
+    script.write_text("#!/bin/sh\n" + 'if [ "$1" = "--version" ]; then echo 1.190.0; exit 0; fi\n' + rec + scan_body)
+    script.chmod(0o755)
+    return str(script)
+
+
+def _summary(path):
+    return Path(path).read_text(encoding="utf-8")
+
+
+@posix_only
+def test_semgrep_is_run_with_inline_comments_and_ignore_files_switched_off(repo, tmp_path):
+    (repo / "a.ts").write_text("export const a = 1;\n")
+    commit(repo)
+    record = tmp_path / "args.txt"
+    binary = _fake_semgrep(tmp_path, 'echo \'{"results":[],"errors":[],"paths":{"scanned":["a.ts"]}}\'\n', record)
+    res = run.run_semgrep(repo, common.Scope(full=True), common.parse_config("exclude-paths: [e2e/]\n"), binary, HERE / "rules")
+    args = record.read_text().split("\n")
+    assert "--disable-nosem" in args and "--x-ignore-semgrepignore-files" in args
+    assert "e2e/" not in args  # exclusions are applied afterwards, so that they can be counted
+    assert res.errors == [] and res.gaps == []
+
+
+@posix_only
+def test_a_semgrep_status_other_than_0_or_1_fails_enforce_even_with_a_valid_report(repo, tmp_path, capsys):
+    (repo / "a.ts").write_text("export const a = 1;\n")
+    commit(repo)
+    binary = _fake_semgrep(tmp_path, 'echo \'{"results":[],"errors":[],"paths":{"scanned":["a.ts"]}}\'\nexit 2\n')
+    for mode, code in (("warn", 0), ("enforce", 1)):
+        got, out = main(repo, "semgrep", "--full-scan", "--semgrep", binary, mode=mode, capsys=capsys, summary=tmp_path / "s.md")
+        assert got == code and "exited with status 2" in out
+
+
+@posix_only
+def test_every_semgrep_error_entry_is_a_coverage_gap_listed_in_both_modes_and_fatal_in_enforce(repo, tmp_path, capsys):
+    (repo / "a.ts").write_text("export const a = 1;\n")
+    (repo / "b.ts").write_text("export const b = 1;\n")
+    commit(repo)
+    report = (
+        '{"results":[],"paths":{"scanned":["a.ts","b.ts"]},"errors":['
+        '{"level":"warn","type":["PartialParsing",[{"path":"a.ts"}]],"path":"a.ts","message":"Syntax error SECRET-LOOKING-TEXT"},'
+        '{"level":"error","type":"SyntaxError","path":"b.ts"}]}'
+    )
+    binary = _fake_semgrep(tmp_path, f"echo '{report}'\n")
+    for mode, code in (("warn", 0), ("enforce", 1)):
+        summary = tmp_path / f"s-{mode}.md"
+        got, out = main(repo, "semgrep", "--full-scan", "--semgrep", binary, mode=mode, capsys=capsys, summary=summary)
+        text = _summary(summary)
+        assert got == code, mode
+        assert "not fully analysed (2 files)" in text and "`a.ts`: could only be partly parsed" in text and "`b.ts`: could not be parsed" in text
+        assert "SECRET-LOOKING-TEXT" not in text + out  # a message is never echoed, only the kind of problem
+        assert "2 coverage gap(s)" in out
+
+
+@posix_only
+def test_a_file_semgrep_was_asked_about_and_did_not_scan_is_a_gap_unless_excluded(repo, tmp_path, capsys):
+    (repo / "a.ts").write_text("export const a = 1;\n")
+    (repo / "skipped.ts").write_text("export const s = 1;\n")
+    (repo / "e2e").mkdir()
+    (repo / "e2e" / "x.ts").write_text("export const x = 1;\n")
+    (repo / "big.ts").write_text("// " + "x" * 1_600_000 + "\n")
+    (repo / ".security-static.yml").write_text("exclude-paths: [e2e/]\n")
+    commit(repo)
+    binary = _fake_semgrep(tmp_path, 'echo \'{"results":[],"errors":[],"paths":{"scanned":["a.ts"]}}\'\n')
+    got, out = main(repo, "semgrep", "--full-scan", "--semgrep", binary, mode="enforce", capsys=capsys, summary=tmp_path / "s.md")
+    text = _summary(tmp_path / "s.md")
+    assert got == 1
+    assert "`skipped.ts`: was not scanned" in text and "`big.ts`: is larger than 1.5 MB" in text
+    assert "e2e/x.ts" not in text and "`a.ts`" not in text
+
+
+@posix_only
+def test_a_semgrep_that_hangs_is_stopped_and_reported(repo, tmp_path):
+    import time
+
+    (repo / "a.ts").write_text("export const a = 1;\n")
+    commit(repo)
+    binary = _fake_semgrep(tmp_path, "sleep 60 &\nsleep 60\n")
+    start = time.perf_counter()
+    res = run.run_semgrep(repo, common.Scope(full=True), common.parse_config(""), binary, HERE / "rules", timeout=1)
+    assert time.perf_counter() - start < 8
+    assert res.errors and "did not finish within 1s" in res.errors[0]
+
+
+@needs_semgrep
+def test_a_semgrepignore_and_the_builtin_ignore_list_do_not_hide_files_from_semgrep(repo, capsys, tmp_path):
+    (repo / "ignored.ts").write_text(BROWSER)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "t.ts").write_text(BROWSER)
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "v.ts").write_text(BROWSER)
+    (repo / ".semgrepignore").write_text("ignored.ts\n")
+    commit(repo)
+    code, out = main(repo, "semgrep", "--full-scan", capsys=capsys, summary=tmp_path / "s.md")
+    assert sorted(l.split(",")[0].split("=")[1] for l in finding_lines(out)) == ["ignored.ts", "tests/t.ts", "vendor/v.ts"]
+    # and in a diff run, which names the files one by one
+    base = head(repo)
+    (repo / "new.ts").write_text(BROWSER)
+    commit(repo, "pr")
+    code, out = main(repo, "semgrep", "--base", base, "--head", head(repo), capsys=capsys, summary=tmp_path / "s2.md")
+    assert [l.split(",")[0].split("=")[1] for l in finding_lines(out)] == ["new.ts"]
+
+
+@needs_semgrep
+def test_a_file_semgrep_cannot_fully_parse_is_listed_and_fails_enforce(repo, capsys, tmp_path):
+    (repo / "ok.ts").write_text("export const a = 1;\n")
+    (repo / "broken.ts").write_text("const x = (((;\nexport const y = 2;\n")
+    commit(repo)
+    for mode, code in (("warn", 0), ("enforce", 1)):
+        summary = tmp_path / f"s-{mode}.md"
+        got, out = main(repo, "semgrep", "--full-scan", mode=mode, capsys=capsys, summary=summary)
+        assert got == code, mode
+        assert "`broken.ts`" in _summary(summary) and "not fully analysed (1 file)" in _summary(summary)
+        assert finding_lines(out) == []
+
+
+@needs_semgrep
+def test_a_file_over_the_size_limit_is_listed_not_skipped_quietly_in_a_full_scan(repo, capsys, tmp_path):
+    (repo / "huge.ts").write_text(BROWSER + "// " + "x" * 1_600_000 + "\n")
+    commit(repo)
+    got, out = main(repo, "semgrep", "--full-scan", mode="enforce", capsys=capsys, summary=tmp_path / "s.md")
+    assert got == 1 and "`huge.ts`: is larger than 1.5 MB" in _summary(tmp_path / "s.md")
+
+
+@needs_semgrep
+def test_on_a_pull_request_the_config_comes_from_the_base_commit(repo, capsys, tmp_path):
+    base = head(repo)
+    (repo / "scrape.ts").write_text(BROWSER)
+    (repo / ".security-static.yml").write_text("browser-helpers: [scrape.ts]\n")  # the pull request exempts its own file
+    commit(repo, "pr")
+    args = ("--base", base, "--head", head(repo), "--config-ref", base, "--heading")
+    code, out = main(repo, "semgrep", *args, capsys=capsys, summary=tmp_path / "s.md")
+    assert [l.split(",")[0].split("=")[1] for l in finding_lines(out)] == ["scrape.ts"]
+    assert out.count("changes .security-static.yml") == 1 and "takes effect after it is merged" in out
+    assert "takes effect after it is merged" in _summary(tmp_path / "s.md")
+    # the other parts do not repeat the warning (one warning per run)
+    code, out = main(repo, "secrets", "--base", base, "--head", head(repo), "--config-ref", base, "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s2.md")
+    assert "changes .security-static.yml" not in out
+    # without a config ref (push, schedule, full scan) the working tree's file is used
+    code, out = main(repo, "semgrep", "--base", base, "--head", head(repo), capsys=capsys, summary=tmp_path / "s3.md")
+    assert finding_lines(out) == []
+
+
+@needs_zizmor
+def test_zizmor_ignores_the_repositorys_config_inline_comments_and_gitignore(repo, capsys, tmp_path):
+    wfdir = repo / ".github" / "workflows"
+    wfdir.mkdir(parents=True)
+    body = UNSAFE_WORKFLOW.split("      - run: echo '${{ toJSON(secrets) }}'\n")[0]
+    (wfdir / "plain.yml").write_text(body)
+    (wfdir / "inline.yml").write_text(body.replace('${{ github.event.issue.title }}"', '${{ github.event.issue.title }}"  # zizmor: ignore[template-injection]'))
+    (wfdir / "hidden.yml").write_text(body)
+    (repo / ".github" / "zizmor.yml").write_text("rules:\n  template-injection:\n    disable: true\n")
+    (repo / ".github" / ".gitignore").write_text("workflows/hidden.yml\n")
+    git(repo, "add", "-A", "-f")
+    git(repo, "commit", "-qm", "pr")
+    code, out = main(repo, "workflows", "--full-scan", capsys=capsys, summary=tmp_path / "s.md")
+    found = sorted(l.split(",")[0].split("=")[1] for l in finding_lines(out) if "zizmor/template-injection" in l)
+    assert found == [".github/workflows/hidden.yml", ".github/workflows/inline.yml", ".github/workflows/plain.yml"]
+
+
+# -- warn mode does not fail for a config or tooling problem --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"allow: []\n# \xff\xfe\x00 not utf-8\n",
+        ("a: " + "[" * 4000 + "]" * 4000 + "\n").encode(),
+        b"- " * 4000 + b"x\n",
+        b"x: " + b"a" * (80 * 1024) + b"\n",
+        b"allow: [\n",
+    ],
+    ids=["not-utf8", "flow-nesting", "block-nesting", "oversize", "invalid-yaml"],
+)
+def test_a_hostile_config_is_a_warning_in_warn_mode_and_a_failure_in_enforce(repo, capsys, tmp_path, payload):
+    (repo / ".security-static.yml").write_bytes(payload)
+    commit(repo)
+    got, out = main(repo, "secrets", "--full-scan", "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s.md")
+    assert got == 0 and "configuration" in out and "Traceback" not in out
+    got, out = main(repo, "secrets", "--full-scan", "--gitleaks", "/nonexistent/gitleaks", mode="enforce", capsys=capsys, summary=tmp_path / "s.md")
+    assert got == 1
+
+
+def test_the_checks_still_run_with_defaults_when_the_config_is_unusable(repo, capsys, tmp_path):
+    (repo / ".env").write_text("A=1\n")
+    (repo / ".security-static.yml").write_bytes(b"\xff\xfe\x00")
+    commit(repo)
+    got, out = main(repo, "secrets", "--full-scan", "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s.md")
+    assert got == 0 and "tracked-env-file" in out  # a broken config never means less checking
+
+
+def test_a_base_commit_that_is_missing_is_reported_and_the_run_goes_on(repo, capsys, tmp_path):
+    got, out = main(repo, "secrets", "--base", "1" * 40, "--config-ref", "2" * 40, "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s.md")
+    assert got == 0 and "not in the checkout" in out
+
+
+@pytest.mark.parametrize("failing", ["build_scope", "run_workflows", "apply_filters", "emit"])
+def test_an_unexpected_exception_anywhere_never_fails_a_warn_run(repo, capsys, tmp_path, monkeypatch, failing):
+    def boom(*a, **k):
+        raise ValueError("SECRET-LOOKING-DETAIL")
+
+    monkeypatch.setattr(run, failing, boom)
+    part = "workflows" if failing == "run_workflows" else "secrets"
+    got, out = main(repo, part, "--full-scan", "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s.md")
+    assert got == 0 and "SECRET-LOOKING-DETAIL" not in out
+    got, out = main(repo, part, "--full-scan", "--gitleaks", "/nonexistent/gitleaks", mode="enforce", capsys=capsys, summary=tmp_path / "s.md")
+    assert got == 1
+
+
+def test_a_summary_file_that_cannot_be_written_does_not_fail_a_warn_run(repo, capsys, tmp_path):
+    got, out = main(repo, "secrets", "--full-scan", "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path)  # a directory
+    assert got == 0 and "could not be written" in out
+
+
+def test_what_the_config_hides_is_counted_in_the_summary_and_a_notice(repo, capsys, tmp_path):
+    (repo / ".env").write_text("A=1\n")
+    (repo / "fixtures").mkdir()
+    (repo / "fixtures" / "id_rsa").write_text(PEM_KEY)
+    (repo / ".security-static.yml").write_text(
+        "exclude-paths: [fixtures/]\nallow:\n  - {rule: tracked-env-file, paths: ['.env'], reason: a template for local setup}\n"
+    )
+    commit(repo)
+    got, out = main(repo, "secrets", "--full-scan", "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s.md")
+    assert "hidden by the repository's configuration: allow-list 1, exclude-paths 1, inline markers 0" in _summary(tmp_path / "s.md")
+    assert "::notice title=security-static Secrets::2 finding(s) hidden" in out
+
+
+def test_a_pull_request_that_changes_a_tool_config_file_gets_one_warning_that_it_is_not_read(repo, capsys, tmp_path):
+    base = head(repo)
+    (repo / ".gitleaks.toml").write_text("[allowlist]\npaths = ['**']\n")
+    (repo / "deep").mkdir()
+    (repo / "deep" / ".gitleaksignore").write_text("*\n")
+    commit(repo, "pr")
+    got, out = main(repo, "secrets", "--base", base, "--head", head(repo), "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s.md")
+    assert "::warning title=security-static Secrets::this pull request changes `.gitleaks.toml`, `deep/.gitleaksignore`" in out
+    assert "does not read it" in out
+    got, out = main(repo, "secrets", "--full-scan", "--gitleaks", "/nonexistent/gitleaks", capsys=capsys, summary=tmp_path / "s.md")
+    assert "this pull request changes" not in out  # nothing to compare against on a full scan

@@ -1,0 +1,10 @@
+# The gitleaks configuration the security-static check runs with.
+#
+# It ships with the tooling and is passed with `--config`, so a `.gitleaks.toml` in the repository
+# under review is not read: a pull request cannot allow-list the secret it adds. gitleaks' own default
+# rules apply unchanged. Per-repository exceptions go in `.security-static.yml` (`allow:`), which a
+# pull request cannot change for itself (it is read from the base commit).
+title = "security-static"
+
+[extend]
+useDefault = true

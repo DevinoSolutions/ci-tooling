@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from common import Config, Finding, PartResult, Scope, commit_exists, git
+from common import Config, Finding, PartResult, Scope, commit_exists, git, run_bounded
 
 TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
 
@@ -65,21 +65,29 @@ def is_key_file(root: Path, rel: str) -> bool:
     return bool(_PRIVATE_KEY_BLOCK.search(head))
 
 
-def check_tracked_files(root: Path, scope: Scope, cfg: Config) -> list[Finding]:
+def check_tracked_files(root: Path, scope: Scope, cfg: Config, suppressed: dict[str, int] | None = None) -> list[Finding]:
+    """Tracked env and key files. `suppressed` (when given) counts what the config hid."""
+    hidden = suppressed if suppressed is not None else {}
     if scope.full:
         names = [n for n in git(root, "ls-files", "-z").split("\0") if n]
     else:
         names = scope.touched
     out: list[Finding] = []
     for rel in names:
-        if cfg.excluded(rel):
-            continue
         name = rel.rsplit("/", 1)[-1]
         if is_env_file(name):
-            out.append(Finding("secret-files", "tracked-env-file", rel, 0, _ENV_ADVICE, severity="error", detail=_ENV_DETAIL))
+            found = Finding("secret-files", "tracked-env-file", rel, 0, _ENV_ADVICE, severity="error", detail=_ENV_DETAIL)
         elif is_key_file(root, rel):
-            out.append(Finding("secret-files", "tracked-private-key", rel, 0, _KEY_ADVICE, severity="error", detail=_KEY_DETAIL))
-    return [f for f in out if not cfg.allowed(f.rule, f.path)]
+            found = Finding("secret-files", "tracked-private-key", rel, 0, _KEY_ADVICE, severity="error", detail=_KEY_DETAIL)
+        else:
+            continue
+        if cfg.excluded(rel):
+            hidden["exclude-paths"] = hidden.get("exclude-paths", 0) + 1
+        elif cfg.allowed(found.rule, found.path):
+            hidden["allow-list"] = hidden.get("allow-list", 0) + 1
+        else:
+            out.append(found)
+    return out
 
 
 # --------------------------------------------------------------------------------------------
@@ -102,14 +110,24 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
 
 def gitleaks_version(binary: str) -> str:
     try:
-        out = subprocess.run([binary, "version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        out = run_bounded([binary, "version"], 30).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
     return out.splitlines()[0][:40] if out else ""
 
 
-def parse_gitleaks_report(path: Path, cfg: Config) -> list[Finding]:
+# The configuration gitleaks runs with. It ships with the tooling: a `.gitleaks.toml` or a
+# `.gitleaksignore` in the repository under review is not read (`--config` comes first in gitleaks'
+# own precedence list, and `--gitleaks-ignore-path` is pointed at an empty directory).
+GITLEAKS_CONFIG = Path(__file__).resolve().parent / "gitleaks.toml"
+# Files in a repository that gitleaks would honour if it were not told otherwise. A pull request that
+# touches one is worth a reviewer's eye even though this check does not read it.
+GITLEAKS_CONFIG_FILES = (".gitleaks.toml", ".gitleaksignore", ".gitattributes")
+
+
+def parse_gitleaks_report(path: Path, cfg: Config, suppressed: dict[str, int] | None = None) -> list[Finding]:
     """Findings from a gitleaks JSON report. Only rule id, file, line and commit are read."""
+    hidden = suppressed if suppressed is not None else {}
     try:
         records = json.loads(path.read_text(encoding="utf-8") or "[]")
     except (OSError, ValueError):
@@ -123,7 +141,13 @@ def parse_gitleaks_report(path: Path, cfg: Config) -> list[Finding]:
         commit = commit if re.fullmatch(r"[0-9a-f]{0,8}", commit) else ""
         line = r.get("StartLine")
         line = line if isinstance(line, int) and line > 0 else 0
-        if not rel or cfg.excluded(rel) or cfg.allowed("gitleaks", rel):
+        if not rel:
+            continue
+        if cfg.excluded(rel):
+            hidden["exclude-paths"] = hidden.get("exclude-paths", 0) + 1
+            continue
+        if cfg.allowed("gitleaks", rel):
+            hidden["allow-list"] = hidden.get("allow-list", 0) + 1
             continue
         out.append(
             Finding(
@@ -139,47 +163,57 @@ def parse_gitleaks_report(path: Path, cfg: Config) -> list[Finding]:
     return out
 
 
-def run_gitleaks(root: Path, scope: Scope, cfg: Config, binary: str, timeout: int = 600) -> PartResult:
+def run_gitleaks(
+    root: Path, scope: Scope, cfg: Config, binary: str, timeout: int = 240, config: Path | None = None
+) -> PartResult:
     res = PartResult("gitleaks", gitleaks_version(binary))
     if not res.version:
         res.errors.append("the gitleaks binary is not available on this runner")
         return res
+    config = config or GITLEAKS_CONFIG
+    if not config.is_file():
+        res.errors.append("the gitleaks configuration that ships with the tooling is missing")
+        return res
+    # `--text` on every `git log -p`: a `.gitattributes` the repository carries (`* -diff`) must not
+    # turn a file's patch into "Binary files differ", which gitleaks would read as nothing to scan.
     if scope.full:
-        log_opts: list[str] = []
+        log_opts = ["--log-opts", "--full-history --all --text"]
         res.notes.append("scanned the whole history of the repository")
     else:
         head = scope.pr_head or scope.head
         if not commit_exists(root, head):
             res.errors.append("the pull request head commit is not in the checkout (fetch-depth: 0 is required)")
             return res
-        log_opts = ["--log-opts", f"{scope.base}..{head}"]
+        log_opts = ["--log-opts", f"--text {scope.base}..{head}"]
         res.notes.append(f"scanned the commits in `{scope.base[:12]}..{head[:12]}` only")
 
     with tempfile.TemporaryDirectory(prefix="security-static-") as tmp:
         report = Path(tmp) / "report.json"
+        no_ignore_dir = Path(tmp) / "no-gitleaksignore"
+        no_ignore_dir.mkdir()
         cmd = [
             binary, "git", *log_opts,
+            "--config", str(config),
+            "--gitleaks-ignore-path", str(no_ignore_dir),
+            "--ignore-gitleaks-allow",
             "--redact", "--no-banner", "--log-level", "error",
             "--report-format", "json", "--report-path", str(report),
             "--exit-code", "0", str(root),
         ]  # fmt: skip
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_TOKEN", "GH_TOKEN"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_TOKEN", "GH_TOKEN", "GITLEAKS_"))}
         try:
-            proc = subprocess.run(
-                cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
-            )  # fmt: skip
+            # Nothing gitleaks prints is kept: its output can quote the line it matched.
+            proc = run_bounded(cmd, timeout, cwd=root, env=env, capture=False)
         except subprocess.TimeoutExpired:
             res.errors.append(f"gitleaks did not finish within {timeout}s")
             return res
         if proc.returncode != 0:
-            # Nothing from gitleaks is echoed: its stderr can quote the line it matched.
             res.errors.append(f"gitleaks exited with status {proc.returncode}; run it locally with `--redact` to see why")
             return res
         if not report.exists():
             return res  # no report file means no findings
         try:
-            res.findings = parse_gitleaks_report(report, cfg)
+            res.findings = parse_gitleaks_report(report, cfg, res.suppressed)
         except RuntimeError as exc:
             res.errors.append(str(exc))
     return res

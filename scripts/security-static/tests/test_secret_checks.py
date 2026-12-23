@@ -200,7 +200,13 @@ exit 0
     res = run_gitleaks(repo, scope, parse_config(""), binary)
     args = argfile.read_text().split("\n")
     assert "--redact" in args
-    assert f"{base}..{head(repo)}" in args
+    assert any(a.endswith(f"{base}..{head(repo)}") for a in args)
+    log_opts = args[args.index("--log-opts") + 1]
+    assert log_opts.split()[0] == "--text"  # a `.gitattributes` in the repository must not turn a patch into "binary"
+    assert args[args.index("--config") + 1] == str(secret_checks.GITLEAKS_CONFIG)  # the config that ships here, not the repo's
+    ignore_dir = args[args.index("--gitleaks-ignore-path") + 1]
+    assert ignore_dir and not (Path(ignore_dir) / ".gitleaksignore").exists()
+    assert "--ignore-gitleaks-allow" in args
     assert "--exit-code" in args and args[args.index("--exit-code") + 1] == "0"
     assert len(res.findings) == 1 and res.errors == []
     out = capsys.readouterr()
@@ -272,3 +278,69 @@ def test_real_gitleaks_full_scan_covers_history(repo):
     res = run_gitleaks(repo, Scope(full=True), parse_config(""), shutil.which("gitleaks"))
     assert [f.path for f in res.findings] == ["old.ts"]
     assert secret not in repr(res)
+
+
+# -- the gitleaks wrapper cannot be steered by the repository under review ------------------------------
+
+
+def test_the_shipped_gitleaks_config_exists_and_extends_the_defaults():
+    text = secret_checks.GITLEAKS_CONFIG.read_text(encoding="utf-8")
+    assert "useDefault = true" in text and "[allowlist" not in text.lower() and "[[rules" not in text
+
+
+@posix_only
+def test_a_gitleaks_that_hangs_is_stopped_and_reported(repo, tmp_path):
+    import time
+
+    binary = _fake(tmp_path, 'if [ "$1" = "version" ]; then echo 8.30.1; exit 0; fi\nsleep 60 &\nsleep 60\n')
+    base = head(repo)
+    (repo / "a.txt").write_text("a\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "pr")
+    start = time.perf_counter()
+    res = run_gitleaks(repo, build_scope(repo, base, head(repo), False), parse_config(""), binary, timeout=1)
+    assert time.perf_counter() - start < 8
+    assert res.errors and "did not finish within 1s" in res.errors[0]
+
+
+def test_what_the_config_hides_from_the_gitleaks_report_and_the_tracked_files_is_counted(tmp_path, repo):
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps([{"RuleID": "r", "File": "fixtures/a.ts", "StartLine": 1}, {"RuleID": "r", "File": "legacy/b.ts", "StartLine": 1}, {"RuleID": "r", "File": "src/c.ts", "StartLine": 1}]))
+    cfg = parse_config("exclude-paths: ['fixtures/']\nallow:\n  - {rule: gitleaks, paths: ['legacy/'], reason: old and rotated}\n")
+    hidden = {"allow-list": 0, "exclude-paths": 0, "inline markers": 0}
+    assert [f.path for f in parse_gitleaks_report(p, cfg, hidden)] == ["src/c.ts"]
+    assert hidden == {"allow-list": 1, "exclude-paths": 1, "inline markers": 0}
+    # the same allow entry also names a rule as `gitleaks:<id>`
+    assert parse_config("allow:\n  - {rule: 'gitleaks:r', paths: ['**'], reason: because}\n").allowed("gitleaks:r", "x.ts")
+
+    (repo / "test").mkdir()
+    (repo / "test" / "id_rsa").write_text(PEM_HEADER)
+    (repo / ".env").write_text("A=1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "add")
+    cfg = parse_config("allow:\n  - {rule: tracked-private-key, paths: ['test/'], reason: a throwaway test key}\nexclude-paths: ['.env']\n")
+    hidden = {}
+    assert secret_checks.check_tracked_files(repo, Scope(full=True), cfg, hidden) == []
+    assert hidden == {"allow-list": 1, "exclude-paths": 1}
+
+
+@needs_gitleaks
+def test_real_gitleaks_ignores_the_repositorys_own_config_ignore_file_inline_allow_and_gitattributes(repo, tmp_path):
+    base = head(repo)
+    tokens = {n: fake_token() for n in ("plain", "toml", "inline", "hidden")}
+    (repo / "plain.ts").write_text(f'export const a = "{tokens["plain"]}";\n')
+    (repo / "by_config.ts").write_text(f'export const b = "{tokens["toml"]}";\n')
+    (repo / "by_inline.ts").write_text(f'export const c = "{tokens["inline"]}"; // gitleaks:allow\n')
+    (repo / "by_attributes.ts").write_text(f'export const d = "{tokens["hidden"]}";\n')
+    (repo / ".gitleaks.toml").write_text('[extend]\nuseDefault = true\n[allowlist]\npaths = ["by_config.ts"]\n')
+    (repo / ".gitleaksignore").write_text("*\n")
+    (repo / ".gitattributes").write_text("* -diff\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "pr")
+    scope = build_scope(repo, base, head(repo), full_scan=False)
+    res = run_gitleaks(repo, scope, parse_config(""), shutil.which("gitleaks"))
+    assert res.errors == []
+    assert sorted(f.path for f in res.findings) == ["by_attributes.ts", "by_config.ts", "by_inline.ts", "plain.ts"]
+    assert not any(t in repr(res) for t in tokens.values())
+    full = run_gitleaks(repo, Scope(full=True), parse_config(""), shutil.which("gitleaks"))
+    assert sorted(f.path for f in full.findings) == ["by_attributes.ts", "by_config.ts", "by_inline.ts", "plain.ts"]

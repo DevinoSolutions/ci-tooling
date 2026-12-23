@@ -2,7 +2,7 @@
 
 import pytest
 
-from workflow_checks import check_publish, check_tojson
+from workflow_checks import check_publish, check_tojson, run_checks
 
 
 # -- toJSON ------------------------------------------------------------------------------------
@@ -193,3 +193,42 @@ def test_reusable_workflow_jobs_and_broken_yaml_do_not_crash():
     assert check_publish("w.yml", "on: [unclosed\n") == []
     assert check_publish("w.yml", "") == []
     assert check_publish("w.yml", "- not a mapping\n") == []
+
+
+# -- bounded input and counted markers ----------------------------------------------------------
+
+
+def test_a_very_long_line_with_many_expression_openers_is_scanned_in_bounded_time():
+    import time
+
+    line = "      - run: echo " + "${{ toJSON( " * 20000 + "\n"  # many `${{`, no `}}`: quadratic for an unbounded regex
+    start = time.perf_counter()
+    assert check_tojson("w.yml", line) == []
+    assert time.perf_counter() - start < 2
+
+
+def test_a_deeply_nested_workflow_does_not_crash_the_publish_check():
+    text = "on: release\njobs: " + "[" * 3000 + "]" * 3000 + "\n"
+    assert check_publish("w.yml", text) == []
+
+
+def test_markers_are_counted_when_they_hide_a_finding():
+    hidden = {}
+    text = "      # security-static: allow-toJSON-context debugging only\n      - run: echo '${{ toJSON(secrets) }}'\n"
+    assert check_tojson("w.yml", text, hidden) == []
+    assert hidden == {"inline markers": 1}
+    hidden = {}
+    header = "# security-static: allow-publish-no-env internal only\n" + wf(TAG_PUSH, steps("npm publish"))
+    assert check_publish("w.yml", header, hidden) == []
+    assert hidden == {"inline markers": 1}
+
+
+def test_a_workflow_file_that_cannot_be_checked_is_a_gap_not_a_crash(tmp_path):
+    wfdir = tmp_path / ".github" / "workflows"
+    wfdir.mkdir(parents=True)
+    (wfdir / "big.yml").write_text("on: push\n# " + "x" * (1024 * 1024 + 10) + "\n")
+    (wfdir / "ok.yml").write_text("on: push\njobs:\n  a:\n    steps:\n      - run: echo '${{ toJSON(secrets) }}'\n")
+    gaps = []
+    found = run_checks(tmp_path, [".github/workflows/big.yml", ".github/workflows/ok.yml"], {}, gaps)
+    assert [f.path for f in found] == [".github/workflows/ok.yml"]
+    assert len(gaps) == 1 and gaps[0][0] == ".github/workflows/big.yml"

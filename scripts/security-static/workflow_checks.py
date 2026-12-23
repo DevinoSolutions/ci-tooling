@@ -128,14 +128,26 @@ _TOJSON_DETAIL = (
 )
 
 
-def check_tojson(rel: str, text: str) -> list[Finding]:
+# The expression pattern is quadratic on a long line with many `${{` and no `}}`, and the line is
+# attacker-controlled: look only at the first MAX_LINE characters of a line that mentions toJSON.
+MAX_LINE = 4000
+MAX_FILE_BYTES = 1024 * 1024
+
+
+def _bump(suppressed: dict[str, int] | None, kind: str = "inline markers") -> None:
+    if suppressed is not None:
+        suppressed[kind] = suppressed.get(kind, 0) + 1
+
+
+def check_tojson(rel: str, text: str, suppressed: dict[str, int] | None = None) -> list[Finding]:
     lines = text.splitlines()
     out: list[Finding] = []
     for n, line in enumerate(lines, start=1):
-        if line.lstrip().startswith("#"):
+        if "tojson" not in line.lower() or line.lstrip().startswith("#"):
             continue
-        for m in _TOJSON.finditer(line):
+        for m in _TOJSON.finditer(line[:MAX_LINE]):
             if marker_near(lines, n, "allow-toJSON-context"):
+                _bump(suppressed)
                 continue
             ctx = m.group(1).lower()
             out.append(
@@ -298,10 +310,10 @@ _PUBLISH_DETAIL = (
 )
 
 
-def check_publish(rel: str, text: str) -> list[Finding]:
+def check_publish(rel: str, text: str, suppressed: dict[str, int] | None = None) -> list[Finding]:
     try:
         doc = load_with_lines(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, RecursionError):
         return []
     if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
         return []
@@ -313,6 +325,7 @@ def check_publish(rel: str, text: str) -> list[Finding]:
     job_names = list(jobs)
     first_job_line = min(jobs.key_lines.values())
     if marker_in_range(lines, 1, first_job_line - 1, "allow-publish-no-env"):
+        _bump(suppressed)
         return []
     out: list[Finding] = []
     for idx, name in enumerate(job_names):
@@ -331,6 +344,7 @@ def check_publish(rel: str, text: str) -> list[Finding]:
         first = jobs.key_lines[name]
         last = (jobs.key_lines[job_names[idx + 1]] - 1) if idx + 1 < len(job_names) else len(lines)
         if marker_in_range(lines, first, last, "allow-publish-no-env"):
+            _bump(suppressed)
             continue
         registries_public = _job_logs_in_to_public_registry(job)
         steps: LList = job["steps"]
@@ -374,14 +388,29 @@ def workflow_files(root: Path) -> list[str]:
     return out
 
 
-def run_checks(root: Path, rels: list[str]) -> list[Finding]:
+def run_checks(
+    root: Path,
+    rels: list[str],
+    suppressed: dict[str, int] | None = None,
+    gaps: list[tuple[str, str]] | None = None,
+) -> list[Finding]:
+    """The custom checks over `rels`. A file that cannot be checked (too big, not readable, not
+    parseable in bounded time) is added to `gaps` as (path, reason) and the others still run."""
     findings: list[Finding] = []
     for rel in rels:
         path = root / rel
-        if not path.is_file():
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        findings += check_tojson(rel, text)
-        if "/workflows/" in "/" + rel:
-            findings += check_publish(rel, text)
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            if path.stat().st_size > MAX_FILE_BYTES:
+                if gaps is not None:
+                    gaps.append((rel, f"larger than {MAX_FILE_BYTES // 1024} KiB, so the workflow checks skipped it"))
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            findings += check_tojson(rel, text, suppressed)
+            if "/workflows/" in "/" + rel:
+                findings += check_publish(rel, text, suppressed)
+        except Exception as exc:  # noqa: BLE001 - one bad file must not stop the others
+            if gaps is not None:
+                gaps.append((rel, f"the workflow checks failed on it ({type(exc).__name__})"))
     return findings

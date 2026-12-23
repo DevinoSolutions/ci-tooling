@@ -1,14 +1,27 @@
 # DevinoSolutions rails — security-static caller. Copy into a repository as
 # .github/workflows/security-static.yml.
 #
-# WARN FIRST. `mode: warn` never fails the job: findings are annotations on the pull request's changed
-# lines and a job summary. Switch to `mode: enforce` when a repository has been clean for a while.
+# WARN FIRST. `mode: warn` advises: findings are annotations on the pull request's changed lines and a
+# job summary, and the job does not fail because of a finding, a bad config or a tool that could not
+# run. Switch to `mode: enforce` when a repository has been clean for a while. Warn mode is advice,
+# not a gate: a change to a workflow file or to the check's config in a pull request is visible in
+# review and is not blocked (the config is read from the base commit, so such a change only takes
+# effect after merge).
+#
+# PIN THE TOOLING WITH THE WORKFLOW. `tooling-ref` is required and must be the same ref as the `uses:`
+# below: a called workflow cannot learn its own commit, so it fetches its rules and scripts from
+# `tooling-ref`. A caller pinned `@<40-hex sha>` passes that same sha as `tooling-ref`; a caller on
+# `@main` passes `main` and gets a warning in the job summary. If the `uses:` below cannot be
+# resolved (a wrong ref, a deleted branch) GitHub fails the caller's whole run at startup: that is a
+# startup failure, not a warning.
 #
 # NO SECRETS, NO WRITE ACCESS. The reusable workflow is in the PUBLIC DevinoSolutions/ci-tooling
 # repository and needs nothing passed: `contents: read` only, no pull request comments, plain
 # `pull_request` (never `pull_request_target`), so it is safe for pull requests from forks. The same
 # caller works in private and public repositories: the workflow picks `ubuntu-devino` for a private
-# caller and `ubuntu-latest` for a public one.
+# caller and `ubuntu-latest` for a public one, and refuses to run a public repository on anything
+# but a GitHub-hosted runner (keep public repositories out of the self-hosted runner groups: that, not
+# this file, is the control).
 #
 # PER-REPOSITORY CONFIG is optional: `.security-static.yml` at the repository root (see
 # scripts/security-static/README.md): the approved browser helper, the outbound-URL guard functions,
@@ -40,5 +53,7 @@ jobs:
     uses: DevinoSolutions/ci-tooling/.github/workflows/security-static.yml@main
     with:
       mode: warn
+      # Must equal the ref after the `@` above (a full 40-character sha when the `uses:` is pinned).
+      tooling-ref: main
       # full-scan: ${{ github.event_name == 'schedule' }}
       # runner: ubuntu-devino-nightly
